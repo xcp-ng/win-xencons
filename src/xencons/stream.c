@@ -43,12 +43,13 @@
 #define STREAM_POOL 'ETRS'
 
 struct _XENCONS_STREAM {
-    PXENCONS_FDO            	Fdo;
-    PXENCONS_THREAD         	Thread;
-    IO_CSQ                  	Csq;
-    LIST_ENTRY              	List;
-    KSPIN_LOCK           	Lock;
-    XENBUS_CONSOLE_INTERFACE 	ConsoleInterface;
+    PXENCONS_FDO                Fdo;
+    PXENCONS_THREAD             Thread;
+    IO_CSQ                      Csq;
+    LIST_ENTRY                  List;
+    KSPIN_LOCK                  Lock;
+    XENBUS_CONSOLE_INTERFACE    ConsoleInterface;
+    BOOLEAN                     Failed;
 };
 
 static FORCEINLINE PVOID
@@ -78,8 +79,13 @@ StreamCsqInsertIrpEx(
 {
     BOOLEAN             ReInsert = (BOOLEAN)(ULONG_PTR)InsertContext;
     PXENCONS_STREAM     Stream;
+    NTSTATUS            status;
 
     Stream = CONTAINING_RECORD(Csq, XENCONS_STREAM, Csq);
+
+    status = STATUS_UNSUCCESSFUL;
+    if (Stream->Failed)
+        goto fail1;
 
     if (ReInsert) {
         // This only occurs if the worker thread de-queued the IRP but
@@ -91,6 +97,11 @@ StreamCsqInsertIrpEx(
     }
 
     return STATUS_SUCCESS;
+
+fail1:
+    Trace("fail1 (%08x)\n", status);
+
+    return status;
 }
 
 IO_CSQ_REMOVE_IRP StreamCsqRemoveIrp;
@@ -206,6 +217,7 @@ StreamWorker(
     PXENCONS_STREAM         Stream = Context;
     PKEVENT                 Event;
     PXENBUS_CONSOLE_WAKEUP  Wakeup;
+    KIRQL                   Irql;
     NTSTATUS                status;
 
     Trace("====>\n");
@@ -344,6 +356,32 @@ fail2:
 fail1:
     Error("fail1 (%08x)\n", status);
 
+    KeAcquireSpinLock(&Stream->Lock, &Irql);
+    Stream->Failed = TRUE;
+    KeReleaseSpinLock(&Stream->Lock, Irql);
+
+    for (;;) {
+        PIRP                Irp;
+        PIO_STACK_LOCATION  StackLocation;
+        UCHAR               MajorFunction;
+
+        Irp = IoCsqRemoveNextIrp(&Stream->Csq, NULL);
+        if (Irp == NULL)
+            break;
+
+        StackLocation = IoGetCurrentIrpStackLocation(Irp);
+        MajorFunction = StackLocation->MajorFunction;
+
+        Irp->IoStatus.Information = 0;
+        Irp->IoStatus.Status = STATUS_UNSUCCESSFUL;
+
+        Trace("FAILED (%02x:%s)\n",
+              MajorFunction,
+              MajorFunctionName(MajorFunction));
+
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    }
+
     return status;
 }
 
@@ -431,6 +469,8 @@ StreamDestroy(
                                      Irp);
     }
     ASSERT(IsListEmpty(&Stream->List));
+
+    Stream->Failed = FALSE;
 
     RtlZeroMemory(&Stream->Csq, sizeof (IO_CSQ));
 
